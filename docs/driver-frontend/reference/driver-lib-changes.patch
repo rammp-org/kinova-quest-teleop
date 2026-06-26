@@ -1,0 +1,51 @@
+diff --git a/include/kinova_lowlevel/kortex_transport.h b/include/kinova_lowlevel/kortex_transport.h
+index ac8cb26..0a7a56d 100644
+--- a/include/kinova_lowlevel/kortex_transport.h
++++ b/include/kinova_lowlevel/kortex_transport.h
+@@ -16,6 +16,7 @@ class KortexTransport : public Transport {
+   void send(const JointCommand&) override;
+   void receive(JointFeedback&) override;
+   void safe_shutdown() override;
++  void clear_faults() override;
+  private:
+   struct Impl;
+   std::unique_ptr<Impl> impl_;
+diff --git a/include/kinova_lowlevel/transport.h b/include/kinova_lowlevel/transport.h
+index e9c802a..2194f7b 100644
+--- a/include/kinova_lowlevel/transport.h
++++ b/include/kinova_lowlevel/transport.h
+@@ -13,5 +13,8 @@ class Transport {
+   virtual void send(const JointCommand&) = 0;                      // non-blocking
+   virtual void receive(JointFeedback&) = 0;
+   virtual void safe_shutdown() = 0;
++  // Runtime fault recovery (e.g. after a protective stop). Default no-op so
++  // transports without faults (SimTransport) need not implement it.
++  virtual void clear_faults() {}
+ };
+ }  // namespace kinova
+diff --git a/src/kortex_transport.cpp b/src/kortex_transport.cpp
+index c9ff441..d42812b 100644
+--- a/src/kortex_transport.cpp
++++ b/src/kortex_transport.cpp
+@@ -285,4 +285,21 @@ void KortexTransport::safe_shutdown() {
+   I.low_level_ = false;
+ }
+ 
++void KortexTransport::clear_faults() {
++  auto& I = *impl_;
++  if (!I.connected_ || !I.base) return;
++  try {
++    I.base->ClearFaults();
++  } catch (...) {
++  }
++  // A protective stop can drop the robot out of low-level servoing. If we were
++  // in low-level mode, re-enter + re-seed so the RT loop can resume commanding.
++  if (I.low_level_) {
++    try {
++      set_servoing_low_level();
++    } catch (...) {
++    }
++  }
++}
++
+ }  // namespace kinova
