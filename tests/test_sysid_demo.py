@@ -66,3 +66,64 @@ def test_start_outside_workspace_is_refused():
     cfg = SafetyConfig()
     with pytest.raises(SystemExit):
         fit_amplitude(np.array([5.0, 0.0, 0.35]), 0.08, cfg, F0)
+
+
+class _SpeakFirstDriver:
+    """Mimics teleop_socket_server: FEEDBACK only goes to a client that has
+    already sent it a packet. A listen-only client hears nothing forever."""
+
+    def __init__(self):
+        self.heard_from_us = False
+        self.controls = []
+        self.targets = []
+        self.closed = False
+
+    def _fb(self):
+        from kinova_teleop.protocol import Feedback
+        return Feedback(q=[0.0] * 7, qd=[0.0] * 7, tau=[0.0] * 7,
+                        ee_pos=[0.45, 0.0, 0.35], ee_quat_wxyz=[0.0, 1.0, 0.0, 0.0])
+
+    def send_control(self, cmd, timeout=0.5):
+        self.heard_from_us = True
+        self.controls.append(cmd)
+        return True
+
+    def send_target(self, pos, quat_wxyz, gripper=0.0, flags=0):
+        self.heard_from_us = True
+        self.targets.append(np.asarray(pos, float))
+
+    def read_feedback(self):
+        return self._fb() if self.heard_from_us else None
+
+    def close(self):
+        self.closed = True
+
+
+def test_registers_with_the_driver_before_waiting_for_feedback(monkeypatch):
+    # Regression: the script used to poll read_feedback() without ever sending,
+    # so against the real server it hung and reported "can't connect".
+    from kinova_teleop import sysid_demo
+    drv = _SpeakFirstDriver()
+    monkeypatch.setattr(sysid_demo, "DriverClient", lambda host, port: drv)
+    rc = sysid_demo.main(["--host", "x", "--period", "0.2", "--cycles", "1",
+                          "--ramp", "0.05", "--rate", "200"])
+    assert rc == 0
+    from kinova_teleop.protocol import ControlCmd
+    assert drv.controls[0] == ControlCmd.FREEZE   # spoke first, before listening
+    assert drv.targets                            # and then actually drove
+    assert drv.closed
+
+
+def test_exits_cleanly_when_driver_never_answers(monkeypatch):
+    from kinova_teleop import sysid_demo
+
+    class _Silent(_SpeakFirstDriver):
+        def send_control(self, cmd, timeout=0.5):
+            return False                          # never acks
+
+    drv = _Silent()
+    monkeypatch.setattr(sysid_demo, "DriverClient", lambda host, port: drv)
+    with pytest.raises(SystemExit) as e:
+        sysid_demo.main(["--host", "x"])
+    assert "mutually exclusive" in str(e.value)   # names the likely real cause
+    assert drv.closed

@@ -15,6 +15,11 @@ Safety: targets go through the same :class:`SafetyFilter` the teleop loop uses
 if the requested envelope would leave the box. Ctrl-C fades out and FREEZEs
 rather than dropping the target.
 
+**Stop the teleop supervisor first.** The driver streams FEEDBACK to whichever
+address last sent it a packet and acts on the most recent POSE_TARGET, so two
+clients fight: the targets interleave and the feedback stream ping-pongs between
+them. ``kinova_teleop.run`` and this script are mutually exclusive.
+
     # dry run, no robot, prints the path extents
     python -m kinova_teleop.sysid_demo --dry-run
 
@@ -136,11 +141,26 @@ def main(argv=None) -> int:
     else:
         print(f"[sysid] driver {host}:{port} @ {rate:g} Hz")
 
+    # UDP chicken-and-egg: the driver streams FEEDBACK to whichever address last
+    # sent it a packet, so a client that only listens is never heard from and
+    # never hears back. Send FREEZE first — it registers our source address AND
+    # parks the arm at its current pose, which is where we want to start. It also
+    # doubles as the connectivity check, since the ack only arrives once feedback
+    # is flowing back to us.
+    if not driver.send_control(ControlCmd.FREEZE, timeout=2.0):
+        driver.close()
+        raise SystemExit(
+            f"no response from the driver at {host}:{port}.\n"
+            "  * is teleop_socket_server running, and on this port?\n"
+            "  * is kinova_teleop.run still running? it and this script are "
+            "mutually exclusive — the driver follows whichever client spoke last, "
+            "so stop the teleop supervisor before starting the demo.")
+
     # Capture the centre from live feedback so the motion is about wherever the
     # arm actually is. Without feedback we have no idea where it is -> refuse.
     center = None
     center_rot = None
-    for _ in range(int(3.0 * 50)):
+    for _ in range(int(2.0 * 50)):
         fb = driver.read_feedback()
         if fb is not None:
             center = np.asarray(fb.ee_pos, float)
@@ -149,9 +169,10 @@ def main(argv=None) -> int:
         time.sleep(0.02)
     if center is None:
         driver.close()
-        raise SystemExit(
-            "no FEEDBACK from the driver — is teleop_socket_server running "
-            f"on {host}:{port}?")
+        raise SystemExit(f"driver at {host}:{port} acked but sent no FEEDBACK")
+    if fb is not None and fb.fault:
+        driver.close()
+        raise SystemExit("driver reports a FAULT — clear it before running the demo")
     print(f"[sysid] centre {np.round(center, 3)}")
 
     safety_cfg = cfg.safety_config()
