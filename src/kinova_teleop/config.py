@@ -27,8 +27,12 @@ class TeleopConfig:
 
     # Mapping.
     r_align_euler_zyx_deg: list = field(default_factory=lambda: [0.0, 0.0, 0.0])
-    trans_smooth: float = 0.5
-    rot_smooth: float = 0.5
+    # Output smoothing per tick. This is a first-order lag on the COMMAND, so it
+    # trades directness for jitter rejection: at 60 Hz, 0.5 costs about one tick
+    # (~17 ms) of lag on top of the driver-side lag. Raise toward 1.0 if the arm
+    # feels mushy or disconnected from your hand.
+    trans_smooth: float = 0.8
+    rot_smooth: float = 0.8
     jump_pos_tol: float = 0.05
     jump_rot_tol: float = 0.5
     pos_scale: float = 1.0
