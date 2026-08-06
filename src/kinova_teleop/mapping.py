@@ -8,7 +8,9 @@ needed. Only the controller->base **rotation** (``R_align``) must be right for
 
 Convention is decoupled (DROID / oculus_reader style): controller translation
 maps to EE translation and controller rotation maps to EE rotation,
-independently (no lever-arm coupling). Output is smoothed (lerp translation,
+independently (no lever-arm coupling). Translation is always base frame;
+``rot_frame`` selects whether rotation acts about base axes (default) or the
+tool's own axes. Output is smoothed (lerp translation,
 SLERP rotation) and pose jumps above tolerance are rejected to kill
 teleport-on-glitch.
 """
@@ -35,10 +37,34 @@ class MappingConfig:
     jump_rot_tol: float = 0.5     # radians of controller rotation per tick
     # Optional scaling of controller motion -> EE motion.
     pos_scale: float = 1.0
+    # Frame the ROTATION delta acts in. Position is always base frame.
+    #   "base" (default) - rotate the EE about BASE axes. The delta is spatial
+    #       (left-multiplied). Feels right while your hand and the tool are
+    #       roughly aligned.
+    #   "tool"           - rotate the EE about its OWN axes. The delta is a body
+    #       rotation in the controller's own frame, applied on the right. Feels
+    #       right when the tool points somewhere your hand does not, which is
+    #       most of the time once the arm is working away from you.
+    rot_frame: str = "base"
+    # Correspondence from controller BODY axes to EE BODY axes, used only when
+    # rot_frame == "tool". Identity means "twist the controller about its own
+    # forward axis -> the tool twists about its own forward axis".
+    #
+    # NOTE this knob is the whole content of the choice. Setting it to
+    # R_tool = ee_ref^-1 * (R_align * ctrl_ref) -- the offset implied at engage
+    # time -- makes tool frame algebraically IDENTICAL to base frame (see
+    # test_tool_frame_with_engage_offset_matches_base_frame). Switching frames
+    # without deciding the axis correspondence changes nothing.
+    R_tool: Rotation = None  # type: ignore[assignment]
 
     def __post_init__(self):
         if self.R_align is None:
             self.R_align = Rotation.identity()
+        if self.R_tool is None:
+            self.R_tool = Rotation.identity()
+        if self.rot_frame not in ("base", "tool"):
+            raise ValueError(
+                f"rot_frame must be 'base' or 'tool', got {self.rot_frame!r}")
 
 
 @dataclass
@@ -117,11 +143,21 @@ class ClutchedDeltaMapper:
         R = self.cfg.R_align
         dp_ctrl = (ctrl_pos - self._ctrl_ref_pos) * self.cfg.pos_scale
         dp_base = R.apply(dp_ctrl)
-        dR_ctrl = ctrl_rot * self._ctrl_ref_rot.inv()
-        dR_base = R * dR_ctrl * R.inv()
-
         raw_pos = self._ee_ref_pos + dp_base
-        raw_rot = dR_base * self._ee_ref_rot
+
+        if self.cfg.rot_frame == "tool":
+            # Body delta in the controller's OWN frame, re-expressed on the EE's
+            # own axes and applied on the RIGHT. R_align cancels out entirely here
+            # (it drops out of C_ref^-1 C), so rotation no longer depends on the
+            # translation calibration -- only R_tool sets the axis correspondence.
+            dR_body = self._ctrl_ref_rot.inv() * ctrl_rot
+            Rt = self.cfg.R_tool
+            raw_rot = self._ee_ref_rot * (Rt * dR_body * Rt.inv())
+        else:
+            # Spatial delta conjugated into base and applied on the LEFT, i.e. the
+            # EE rotates about BASE axes.
+            dR_ctrl = ctrl_rot * self._ctrl_ref_rot.inv()
+            raw_rot = (R * dR_ctrl * R.inv()) * self._ee_ref_rot
 
         # --- smooth the commanded output ------------------------------------
         a = self.cfg.trans_smooth

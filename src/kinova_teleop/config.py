@@ -32,6 +32,9 @@ class TeleopConfig:
     jump_pos_tol: float = 0.05
     jump_rot_tol: float = 0.5
     pos_scale: float = 1.0
+    # "base" (rotate about base axes) or "tool" (rotate about the EE's own axes).
+    rot_frame: str = "base"
+    r_tool_euler_zyx_deg: list = field(default_factory=lambda: [0.0, 0.0, 0.0])
 
     # Safety.
     ws_min: list = field(default_factory=lambda: [0.2, -0.4, 0.05])
@@ -54,11 +57,15 @@ class TeleopConfig:
     def r_align(self) -> Rotation:
         return Rotation.from_euler("ZYX", self.r_align_euler_zyx_deg, degrees=True)
 
+    def r_tool(self) -> Rotation:
+        return Rotation.from_euler("ZYX", self.r_tool_euler_zyx_deg, degrees=True)
+
     def mapping_config(self) -> MappingConfig:
         return MappingConfig(
             R_align=self.r_align(), trans_smooth=self.trans_smooth,
             rot_smooth=self.rot_smooth, jump_pos_tol=self.jump_pos_tol,
             jump_rot_tol=self.jump_rot_tol, pos_scale=self.pos_scale,
+            rot_frame=self.rot_frame, R_tool=self.r_tool(),
         )
 
     def safety_config(self) -> SafetyConfig:
