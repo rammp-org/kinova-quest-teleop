@@ -1,0 +1,7 @@
+r_align_euler_zyx_deg: [128.7663, -8.3652, 92.4841]
+
+# Workspace box (base frame, meters). Expanded +0.30 m on the left/right/up and
+# forward faces; backward (xmin) and downward (zmin) kept fixed so the arm never
+# reaches behind the base or into the table.
+ws_min: [0.0, -0.70, 0.05]
+ws_max: [1.05, 0.70, 1.00]

@@ -16,12 +16,17 @@ import argparse
 from . import scenarios
 from .config import TeleopConfig
 from .driver_client import DriverClient, LoopbackDriver
-from .pose_source import MockPoseSource
+from .pose_source import MockPoseSource, OculusPoseSource
 from .teleop_loop import TeleopLoop
 
 
-def build_source(scenario: str):
-    return MockPoseSource(script=scenarios.get(scenario))
+def build_source(name: str, scenario: str, hand: str, quest_ip: str | None):
+    if name == "scripted":
+        return MockPoseSource(script=scenarios.get(scenario))
+    if name == "quest":
+        # Real headset over ADB. Grip = clutch deadman; index trigger = gripper.
+        return OculusPoseSource(hand=hand, ip_address=quest_ip)
+    raise SystemExit(f"unknown source '{name}'")
 
 
 def make_monitor(every: int):
@@ -52,6 +57,12 @@ def build_driver(name: str, cfg: TeleopConfig):
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Kinova VR teleop supervisor")
+    ap.add_argument("--source", default="scripted", choices=["scripted", "quest"],
+                    help="pose source: scripted mock or the real Meta Quest")
+    ap.add_argument("--hand", default="r", choices=["r", "l"],
+                    help="which Quest controller to drive from (--source quest)")
+    ap.add_argument("--quest-ip", default=None,
+                    help="Quest IP for ADB-over-network (default: USB)")
     ap.add_argument("--scenario", default="demo",
                     help="mock-Quest scenario (see --list-scenarios)")
     ap.add_argument("--list-scenarios", action="store_true",
@@ -78,13 +89,18 @@ def main(argv: list[str] | None = None) -> int:
     if args.rate:
         cfg.rate_hz = args.rate
 
-    source = build_source(args.scenario)
+    source = build_source(args.source, args.scenario, args.hand, args.quest_ip)
     driver = build_driver(args.driver, cfg)
     loop = TeleopLoop(source, driver, cfg)
 
-    print(f"[teleop] scenario={args.scenario} driver={args.driver} "
-          f"rate={cfg.rate_hz}Hz")
-    print(f"[teleop] expect: {scenarios.EXPECTATIONS.get(args.scenario, '')}")
+    if args.source == "quest":
+        print(f"[teleop] source=quest hand={args.hand} "
+              f"driver={args.driver} rate={cfg.rate_hz}Hz")
+        print("[teleop] hold the GRIP (deadman) to engage; index trigger = gripper")
+    else:
+        print(f"[teleop] source=scripted scenario={args.scenario} "
+              f"driver={args.driver} rate={cfg.rate_hz}Hz")
+        print(f"[teleop] expect: {scenarios.EXPECTATIONS.get(args.scenario, '')}")
     hook = make_monitor(every=max(1, int(cfg.rate_hz // 4))) if args.verbose else None
     try:
         stats = loop.run(max_ticks=args.max_ticks, tick_hook=hook)

@@ -3,10 +3,68 @@
 import numpy as np
 
 from kinova_teleop.config import TeleopConfig
-from kinova_teleop.driver_client import LoopbackDriver
+from kinova_teleop.driver_client import DriverInterface, LoopbackDriver
 from kinova_teleop.pose_source import MockPoseSource, ScriptFrame, Buttons
+from kinova_teleop.protocol import Feedback, TargetFlags
 from kinova_teleop.teleop_loop import TeleopLoop
+from kinova_teleop.transforms import quat_wxyz_to_rot, rot_to_quat_wxyz
 from scipy.spatial.transform import Rotation
+
+
+class DroopDriver(DriverInterface):
+    """Impedance arm with a constant gravity sag.
+
+    Unlike LoopbackDriver it does NOT hard-hold on FREEZE: it always settles its
+    EE toward the *commanded* pose, minus a fixed sag (the compliant spring sits
+    below its setpoint under gravity) — like the real C++ driver. Records every
+    commanded target so we can assert the supervisor persists a fixed hold pose.
+    """
+
+    def __init__(self, home_pos, sag=0.01, alpha=0.5):
+        self._pos = np.asarray(home_pos, float).copy()
+        self._rot = Rotation.identity()
+        self.sag = np.array([0.0, 0.0, sag])
+        self.alpha = alpha
+        self.sent = []
+        self._frame = 0
+
+    def send_target(self, pos, quat_wxyz, gripper=0.0, flags=TargetFlags.NONE):
+        pos = np.asarray(pos, float)
+        self.sent.append((pos.copy(), flags))
+        self._pos = self._pos + self.alpha * ((pos - self.sag) - self._pos)
+        self._rot = quat_wxyz_to_rot(quat_wxyz)
+        self._frame += 1
+
+    def send_gains(self, gains):
+        pass
+
+    def send_control(self, cmd, timeout=0.5):
+        return True
+
+    def read_feedback(self):
+        return Feedback(q=[0.0] * 7, qd=[0.0] * 7, tau=[0.0] * 7,
+                        ee_pos=list(self._pos),
+                        ee_quat_wxyz=list(rot_to_quat_wxyz(self._rot)),
+                        gripper_state=0.0, fault=False, frame_id=self._frame)
+
+
+def test_frozen_target_is_persisted_not_resampled_from_feedback():
+    # A driver that sags below its setpoint: if the supervisor re-sends the
+    # measured (drooping) pose each tick, the target chases the droop and the arm
+    # runs away. The freeze target must instead be a fixed, persisted pose.
+    cfg = TeleopConfig(rate_hz=1000.0)
+    frames = [ScriptFrame(pos=np.zeros(3), rot=Rotation.identity(),
+                          grip=False, trigger=0.0) for _ in range(60)]
+    drv = DroopDriver(home_pos=cfg.home_pos)
+    loop = TeleopLoop(MockPoseSource(script=frames), drv, cfg)
+    loop.run(max_ticks=60)
+
+    freeze = [p for (p, f) in drv.sent if f & TargetFlags.FREEZE]
+    assert len(freeze) > 5
+    # Every frozen target identical => last command persisted (no drift).
+    assert all(np.allclose(p, freeze[0], atol=1e-9) for p in freeze)
+    # And the arm settles instead of running away downward.
+    assert drv.read_feedback().ee_pos[2] > cfg.home_pos[2] - 0.05
 
 
 def make_loop(cfg=None, script=None):

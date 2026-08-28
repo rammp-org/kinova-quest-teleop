@@ -112,18 +112,74 @@ class MockPoseSource(PoseSource):
         self._i = 0
 
 
-class OculusPoseSource(PoseSource):
-    """Real Meta Quest source (integration phase — not used in headless dev).
+def parse_oculus_sample(transforms: dict, buttons: dict, hand: str = "r",
+                        ) -> tuple[np.ndarray | None, Buttons]:
+    """Decode one ``oculus_reader`` snapshot into ``(pose_4x4, Buttons)``.
 
-    Wraps ``oculus_reader`` over ADB (~70 Hz) and applies the OpenXR->ROS axis
-    conversion (crib the NeuracoreAI fork) before returning a base-aligned pose.
-    Implemented at integration; raising keeps the interface honest until then.
+    The controller pose is returned **raw**, in the headset's own right-handed
+    frame (verified det=+1, orthonormal). No axis remap happens here: the
+    clutched delta-pose mapper applies ``R_align`` (controller->base) as the one
+    calibration knob, so a fixed conversion would just be a redundant second
+    knob fighting it.
+
+    ``hand`` is ``"r"`` or ``"l"``. ``grip`` (the squeeze trigger, ``RG``/``LG``)
+    is the clutch deadman; the index ``trigger`` (analog ``rightTrig``/
+    ``leftTrig`` in 0..1) drives the gripper.
+
+    Deadman safety: if the hand's transform is absent (startup before the first
+    sample, or tracking dropped), this returns ``(None, Buttons(grip=False))`` —
+    the clutch is forced released regardless of any stale button state, so the
+    robot freezes rather than chasing a frozen pose.
+    """
+    grip_key = "RG" if hand == "r" else "LG"
+    trig_key = "rightTrig" if hand == "r" else "leftTrig"
+
+    pose = transforms.get(hand)
+    if pose is None:
+        return None, Buttons(grip=False, trigger=0.0)
+
+    trig = buttons.get(trig_key) or (0.0,)
+    return np.asarray(pose, dtype=float), Buttons(
+        grip=bool(buttons.get(grip_key, False)),
+        trigger=float(trig[0]),
+        extra=dict(buttons),
+    )
+
+
+class OculusPoseSource(PoseSource):
+    """Real Meta Quest source: wraps ``oculus_reader`` over ADB (~70 Hz).
+
+    The reader runs its own background thread polling the headset; ``read()`` is
+    non-blocking and returns the latest snapshot. The raw controller pose is
+    passed straight through (see :func:`parse_oculus_sample`); base alignment is
+    the mapper's ``R_align``. When no pose is available the last good pose is
+    held but the clutch is forced released (deadman freeze).
+
+    ``reader`` is injectable for testing; left ``None`` it constructs a real
+    ``OculusReader`` (imported lazily so this module imports on hosts without
+    ADB / the headset package installed).
     """
 
-    def __init__(self, *args, **kwargs):
-        raise NotImplementedError(
-            "OculusPoseSource is wired during headset integration (build step 9)."
-        )
+    def __init__(self, hand: str = "r", reader=None, ip_address: str | None = None):
+        if hand not in ("r", "l"):
+            raise ValueError(f"hand must be 'r' or 'l', got {hand!r}")
+        self.hand = hand
+        if reader is None:
+            from oculus_reader.reader import OculusReader  # lazy: needs ADB
+            reader = OculusReader(ip_address=ip_address)
+        self.reader = reader
+        self._last_pose: np.ndarray | None = None
 
-    def read(self) -> tuple[np.ndarray, Buttons]:  # pragma: no cover
-        raise NotImplementedError
+    def read(self) -> tuple[np.ndarray, Buttons]:
+        transforms, buttons = self.reader.get_transformations_and_buttons()
+        pose, btn = parse_oculus_sample(transforms or {}, buttons or {}, self.hand)
+        if pose is not None:
+            self._last_pose = pose
+        elif self._last_pose is None:
+            self._last_pose = np.eye(4)  # before first sample: valid identity
+        return self._last_pose.copy(), btn
+
+    def close(self) -> None:
+        stop = getattr(self.reader, "stop", None)
+        if callable(stop):
+            stop()
